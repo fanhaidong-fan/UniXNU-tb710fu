@@ -22,7 +22,7 @@ defaults:
     shell: bash
 jobs:
   kernel:
-    runs-on: macos-26
+    runs-on: macos-26-intel
     timeout-minutes: 90
     steps:
       - name: Check out the private device project
@@ -70,11 +70,22 @@ jobs:
       - name: Install the official host tools
         run: |
           set -euo pipefail
-          brew install llvm lld mtools dtc
-          if ! command -v unifdef >/dev/null; then
-            brew install unifdef
-            echo "$(brew --prefix unifdef)/bin" >> "$GITHUB_PATH"
+          LLVM_PREFIX="$(brew --prefix llvm@20)"
+          sudo rm -rf /usr/local/opt/llvm
+          sudo ln -sfn "$LLVM_PREFIX" /usr/local/opt/llvm
+          if [ -d /usr/local/opt/lld ] || [ -e /usr/local/opt/lld ]; then
+            sudo rm -rf /usr/local/opt/lld
           fi
+          sudo ln -sfn "$LLVM_PREFIX" /usr/local/opt/lld
+          echo "$LLVM_PREFIX/bin" >> "$GITHUB_PATH"
+          brew install --force-bottle dtc
+          brew install --force-bottle unifdef
+          echo "$(brew --prefix unifdef)/bin" >> "$GITHUB_PATH"
+          hash -r
+          for t in clang llvm-nm llvm-objcopy llvm-lib lld-link ld.lld dtc unifdef cmake ninja mtools; do
+            echo "tool $t -> $(command -v $t || true)"
+          done
+          ls -la /usr/local/opt/llvm/bin/ | grep -E 'lld|llvm-lib|llvm-rc|llvm-objcopy|llvm-nm|clang' || true
           xcodebuild -version
           xcrun --sdk iphoneos --show-sdk-version
           xcrun --sdk macosx --show-sdk-version
