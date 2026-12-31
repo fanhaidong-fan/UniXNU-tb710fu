@@ -1,0 +1,11 @@
+name: probe-macos
+on: [push, workflow_dispatch]
+jobs:
+  macos-latest:
+    runs-on: macos-latest
+    steps:
+      - run: sw_vers; uname -m
+  macos-26-intel:
+    runs-on: macos-26-intel
+    steps:
+      - run: sw_vers; uname -m
