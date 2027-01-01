@@ -161,3 +161,5 @@ int main(int argc, char** argv) {
   }
   return abl_ok ? 0 : 1;
 }
+
+/* locked-bl CI trigger: rebuild avbverify.exe for Windows offline verification */
