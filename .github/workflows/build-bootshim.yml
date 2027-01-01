@@ -9,14 +9,14 @@ jobs:
     timeout-minutes: 10
     steps:
       - name: Toolchain
-        run: sudo apt-get update -q && sudo apt-get install -y -q gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu
-      - name: Assemble BootShim
+        run: sudo apt-get update -q && sudo apt-get install -y -q clang llvm
+      - name: Assemble BootShim with clang
         run: |
           set -euo pipefail
           curl -fsSL "https://cdn.jsdelivr.net/gh/UniXNU/uefi-sheng@66421cb7bb5694843aec8de1ca3d1de4c20cca38/BootShim/BootShim.S" -o BootShim.S
-          aarch64-linux-gnu-gcc -c -DREQUIRES_KERNEL_HEADER=1 -DFD_BASE=0xA7100000 -DFD_SIZE=0x300000 BootShim.S -o shim.o
-          aarch64-linux-gnu-objcopy -O binary shim.o shim.bin
-          python3 -c "import struct; from pathlib import Path; d=Path('shim.bin').read_bytes(); print(len(d), d[56:60], struct.unpack_from('<QQ',d,8)); assert len(d)==192; assert d[56:60]==bytes([65,82,77,0x64]); assert struct.unpack_from('<QQ',d,8)==(0xA7100000,0x300000+192); print('BootShim OK 192 B')"
+          clang --target=aarch64-linux-gnu -c BootShim.S -o BootShim.elf -DREQUIRES_KERNEL_HEADER=1 -DFD_BASE=0xA7100000 -DFD_SIZE=0x300000
+          llvm-objcopy -O binary BootShim.elf shim.bin
+          python3 -c "import struct; from pathlib import Path; d=Path('shim.bin').read_bytes(); print('shim:',len(d),d[56:60],tuple(hex(x) for x in struct.unpack_from('<QQ',d,8))); assert len(d)==192; assert d[56:60]==bytes([65,82,77,0x64]); assert struct.unpack_from('<QQ',d,8)==(0xA7100000,0x300000+192); print('BootShim OK 192 B')"
       - uses: actions/upload-artifact@v4
         with:
           name: bootshim-bin
