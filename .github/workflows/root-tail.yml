@@ -1,0 +1,140 @@
+name: root-tail-compressed
+
+on:
+  workflow_dispatch:
+    inputs:
+      offset:
+        description: 'Plaintext byte offset already written on device (4096-aligned)'
+        required: true
+        default: '3758354432'
+
+jobs:
+  tail:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      ART_ID: '18391878797'
+      REPO: 'fanhaidong-fan/UniXNU-tb710fu'
+      WANT_SHA: '221d18c76ccd6bcc0ec9141508ef109a254783d029b04e3401993450440ccc7a'
+      WANT_BYTES: '17466130432'
+      ZIP_DATA_START: '20689'
+      ZIP_CSIZE: '17466130448'
+    steps:
+      - name: Stream decrypt, gzip and encrypt tail
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAIL_OFFSET: ${{ github.event.inputs.offset }}
+          KEY: ${{ secrets.TB710FU_ARTIFACT_KEY }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import hashlib, json, os, subprocess, threading, urllib.error, urllib.request, zlib
+          from pathlib import Path
+
+          art = os.environ['ART_ID']
+          repo = os.environ['REPO']
+          offset = int(os.environ['TAIL_OFFSET'])
+          want_bytes = int(os.environ['WANT_BYTES'])
+          want_sha = os.environ['WANT_SHA']
+          data_start = int(os.environ['ZIP_DATA_START'])
+          csize = int(os.environ['ZIP_CSIZE'])
+          key = os.environ['KEY'].strip().encode()
+          assert 0 <= offset <= want_bytes and offset % 4096 == 0
+
+          class NR(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, *a, **k):
+                  return None
+          op = urllib.request.build_opener(NR)
+          req = urllib.request.Request(f'https://api.github.com/repos/{repo}/actions/artifacts/{art}/zip',
+                                       headers={'Authorization': 'Bearer ' + os.environ['GH_TOKEN'],
+                                                'User-Agent': 'tb710fu-tail'})
+          try:
+              op.open(req, timeout=60)
+          except urllib.error.HTTPError as e:
+              url = e.headers['Location']
+          else:
+              raise SystemExit('expected redirect')
+
+          def rng(s, n):
+              for attempt in range(8):
+                  try:
+                      q = urllib.request.Request(url, headers={'Range': f'bytes={s}-{s + n - 1}'})
+                      with urllib.request.urlopen(q, timeout=180) as r:
+                          assert r.status == 206
+                          b = r.read()
+                      if len(b) == n:
+                          return b
+                  except Exception as e:
+                      print('retry range', s, repr(e), flush=True)
+              raise SystemExit(f'range failed {s}')
+
+          salt = rng(data_start, 16)
+          assert salt[:8] == b'Salted__'
+          mk = hashlib.pbkdf2_hmac('sha256', key, salt[8:16], 200000, 48)
+          k, iv = mk[:32], mk[32:48]
+          print(f'offset={offset} tail={want_bytes - offset} salt={salt[8:16].hex()}', flush=True)
+
+          dec = subprocess.Popen(['openssl', 'enc', '-d', '-aes-256-ctr', '-K', k.hex(), '-iv', iv.hex(), '-nopad'],
+                                 stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+          out = Path('root-tail.gz.enc')
+          enc = subprocess.Popen(['openssl', 'enc', '-e', '-aes-256-ctr', '-pbkdf2', '-iter', '200000',
+                                  '-salt', '-pass', 'env:KEY'],
+                                 stdin=subprocess.PIPE, stdout=open(out, 'wb'))
+          chunk = 4 << 20
+          err = []
+
+          def feed():
+              try:
+                  pos = 0
+                  while pos < csize:
+                      n = min(chunk, csize - pos)
+                      dec.stdin.write(rng(data_start + pos, n))
+                      pos += n
+                      if pos % (512 << 20) < chunk:
+                          print(f'copied ciphertext {pos}/{csize}', flush=True)
+                  dec.stdin.close()
+              except Exception as e:
+                  err.append(repr(e))
+                  dec.stdin.close()
+
+          t = threading.Thread(target=feed, daemon=True)
+          t.start()
+
+          z = zlib.compressobj(1, zlib.DEFLATED, 31)
+          tail_sha = hashlib.sha256()
+          pt_pos = 0
+          out_bytes = 0
+          while True:
+              b = dec.stdout.read(1 << 20)
+              if not b:
+                  break
+              pt_pos += len(b)
+              if pt_pos > offset:
+                  part = b[max(0, offset - (pt_pos - len(b))):]
+                  tail_sha.update(part)
+                  c = z.compress(part)
+                  if c:
+                      enc.stdin.write(c)
+                      out_bytes += len(c)
+          tail = z.flush()
+          enc.stdin.write(tail)
+          out_bytes += len(tail)
+          enc.stdin.close()
+          rc_dec = dec.wait()
+          rc_enc = enc.wait()
+          t.join()
+          if err or rc_dec or rc_enc or pt_pos != want_bytes:
+              raise SystemExit(f'FAILED err={err} rc_dec={rc_dec} rc_enc={rc_enc} pt={pt_pos}')
+          manifest = {'offset': offset, 'tail_bytes': want_bytes - offset,
+                      'tail_sha256': tail_sha.hexdigest(), 'full_sha256': want_sha,
+                      'compressed_encrypted_bytes': out.stat().st_size, 'gzip_level': 1}
+          Path('manifest.json').write_text(json.dumps(manifest, indent=2) + '\n')
+          print('TAIL READY', json.dumps(manifest), flush=True)
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tb710fu-root-tail
+          path: |
+            root-tail.gz.enc
+            manifest.json
+          retention-days: 7
