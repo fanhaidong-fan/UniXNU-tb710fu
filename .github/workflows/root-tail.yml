@@ -20,15 +20,18 @@ jobs:
       ZIP_DATA_START: '20689'
       ZIP_CSIZE: '17466130448'
     steps:
-      - name: Stream decrypt, gzip and encrypt tail
+      - name: Parallel stream decrypt, gzip and encrypt tail
         env:
           GH_TOKEN: ${{ github.token }}
           TAIL_OFFSET: ${{ github.event.inputs.offset }}
           KEY: ${{ secrets.TB710FU_ARTIFACT_KEY }}
         run: |
           set -euo pipefail
+          python3 -m pip install -q cryptography
           python3 - <<'PY'
-          import hashlib, json, os, subprocess, threading, urllib.error, urllib.request, zlib
+          import concurrent.futures, hashlib, json, os, subprocess, urllib.error, urllib.request, zlib
+          from collections import deque
+          from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
           from pathlib import Path
 
           art = os.environ['ART_ID']
@@ -56,7 +59,7 @@ jobs:
               raise SystemExit('expected redirect')
 
           def rng(s, n):
-              for attempt in range(8):
+              for attempt in range(12):
                   try:
                       q = urllib.request.Request(url, headers={'Range': f'bytes={s}-{s + n - 1}'})
                       with urllib.request.urlopen(q, timeout=180) as r:
@@ -71,61 +74,55 @@ jobs:
           salt = rng(data_start, 16)
           assert salt[:8] == b'Salted__'
           mk = hashlib.pbkdf2_hmac('sha256', key, salt[8:16], 200000, 48)
-          k, iv = mk[:32], mk[32:48]
+          k_iv = int.from_bytes(mk[32:48], 'big')
+          k = mk[:32]
           print(f'offset={offset} tail={want_bytes - offset} salt={salt[8:16].hex()}', flush=True)
 
-          dec = subprocess.Popen(['openssl', 'enc', '-d', '-aes-256-ctr', '-K', k.hex(), '-iv', iv.hex(), '-nopad'],
-                                 stdin=subprocess.PIPE, stdout=subprocess.PIPE)
           out = Path('root-tail.gz.enc')
           enc = subprocess.Popen(['openssl', 'enc', '-e', '-aes-256-ctr', '-pbkdf2', '-iter', '200000',
                                   '-salt', '-pass', 'env:KEY'],
                                  stdin=subprocess.PIPE, stdout=open(out, 'wb'))
-          chunk = 4 << 20
-          err = []
-
-          def feed():
-              try:
-                  pos = 0
-                  while pos < csize:
-                      n = min(chunk, csize - pos)
-                      dec.stdin.write(rng(data_start + pos, n))
-                      pos += n
-                      if pos % (512 << 20) < chunk:
-                          print(f'copied ciphertext {pos}/{csize}', flush=True)
-                  dec.stdin.close()
-              except Exception as e:
-                  err.append(repr(e))
-                  dec.stdin.close()
-
-          t = threading.Thread(target=feed, daemon=True)
-          t.start()
-
           z = zlib.compressobj(1, zlib.DEFLATED, 31)
           tail_sha = hashlib.sha256()
+          CH = 2 << 20
+          starts = list(range(0, csize, CH))
+          WINDOW = 48
+
+          def fetch(s):
+              return s, rng(data_start + s, min(CH, csize - s))
+
+          ex = concurrent.futures.ThreadPoolExecutor(max_workers=WINDOW)
+          inflight = deque(ex.submit(fetch, s) for s in starts[:WINDOW])
+          tail_bytes = 0
           pt_pos = 0
-          out_bytes = 0
-          while True:
-              b = dec.stdout.read(1 << 20)
-              if not b:
-                  break
-              pt_pos += len(b)
+          for idx, s in enumerate(starts):
+              cs, ct = inflight.popleft().result()
+              assert cs == s
+              if idx + WINDOW < len(starts):
+                  inflight.append(ex.submit(fetch, starts[idx + WINDOW]))
+              if s == 0:
+                  ct = ct[16:]
+              ct_off = 0 if s == 0 else s - 16
+              iv = ((k_iv + ct_off // 16) & ((1 << 128) - 1)).to_bytes(16, 'big')
+              pt = Cipher(algorithms.AES(k), modes.CTR(iv)).decryptor().update(ct)
+              pt_pos += len(pt)
+              assert pt_pos <= want_bytes
               if pt_pos > offset:
-                  part = b[max(0, offset - (pt_pos - len(b))):]
+                  part = pt[max(0, offset - (pt_pos - len(pt))):]
                   tail_sha.update(part)
+                  tail_bytes += len(part)
                   c = z.compress(part)
                   if c:
                       enc.stdin.write(c)
-                      out_bytes += len(c)
-          tail = z.flush()
-          enc.stdin.write(tail)
-          out_bytes += len(tail)
+              if idx % 128 == 0:
+                  print(f'processed {pt_pos}/{want_bytes} plaintext bytes', flush=True)
+          ex.shutdown(wait=True)
+          last = z.flush()
+          enc.stdin.write(last)
           enc.stdin.close()
-          rc_dec = dec.wait()
-          rc_enc = enc.wait()
-          t.join()
-          if err or rc_dec or rc_enc or pt_pos != want_bytes:
-              raise SystemExit(f'FAILED err={err} rc_dec={rc_dec} rc_enc={rc_enc} pt={pt_pos}')
-          manifest = {'offset': offset, 'tail_bytes': want_bytes - offset,
+          rc = enc.wait()
+          assert rc == 0 and pt_pos == want_bytes and tail_bytes == want_bytes - offset
+          manifest = {'offset': offset, 'tail_bytes': tail_bytes,
                       'tail_sha256': tail_sha.hexdigest(), 'full_sha256': want_sha,
                       'compressed_encrypted_bytes': out.stat().st_size, 'gzip_level': 1}
           Path('manifest.json').write_text(json.dumps(manifest, indent=2) + '\n')
